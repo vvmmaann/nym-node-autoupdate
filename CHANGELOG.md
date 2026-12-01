@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.9.5 - 2026-12-01
+
+nym-bridge 0.4 ("Nym Bridges Upgrade"): the bridge setup script now adds TLS on 443 and SSH on 2222
+next to 4443 and 4422. 1.9.4 rejected that and put the old bridge config back.
+
+- **Bridge check** accepts more than one TLS and SSH entry and checks each one: its port serves its
+  published key, and the host firewall lets the port in.
+- **New setup script waits `NYM_NTM_MIN_AGE_HOURS`**, as NTM does. Nym added SSH on 2222 to the bridge
+  script and to NTM's allow-list in the same commit; the bridge step ran at once while NTM waited, so
+  2222 was not let in yet when the bridge was checked.
+- **A failed bridge setup is tried once more after an updater update** (`bridge_cfg_failed` now holds
+  the updater version too), so gateways that failed on 1.9.4 retry with the new check.
+- **ufw on an entry gateway without WireGuard** also opens 443/tcp and 2222/tcp.
+
 ## 1.9.4 - 2026-11-26
 
 - **`status`** asks systemd in the unit's own scope, so a node run as a user service (`SVC_SCOPE=user`)

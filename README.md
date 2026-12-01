@@ -53,27 +53,30 @@ demand. See [Nymi (Telegram alerts)](#nymi-telegram-alerts) below. **The node ne
     before. `NTM_INPUT_POLICY=KEEP` in the config leaves the policy alone.
 - **ufw on an entry gateway without WireGuard** - NTM does not run there, the host keeps ufw. As in
   Nym's deploy, the bridge and Lewes Protocol ports are opened in ufw when it is active: 4443/tcp,
-  4443/udp, 4422/tcp, 41264/tcp, 51264/udp. A port a ufw rule closes is left alone and reported.
+  4443/udp, 4422/tcp, 443/tcp, 2222/tcp, 41264/tcp, 51264/udp. A port a ufw rule closes is left alone and reported.
   A port the operator allows only for some sources or an interface is not opened to everyone.
   `UFW_PORTS_ENABLED=0` in the config turns this off.
 - **Bridge TLS/SSH** - **gateways with a bridge 0.3.0 or newer**. The notes ask to re-run the bridge
   setup.
   - **How:** the updater runs Nym's `quic_bridge_deployment.sh` from develop (pinned to its commit)
     non-interactively, for the installed bridge release. That script installs the bridge package and
-    adds the TLS (tcp/4443) and SSH (tcp/4422) transports.
+    adds the TLS (tcp/4443) and SSH (tcp/4422) transports; for bridge 0.4 also TLS on tcp/443 (unless
+    nginx is set to use 443) and SSH on tcp/2222.
   - **Backup first:** `/etc/nym`, the nym-node config, the bridge binaries and the unit drop-in.
     `Restart=always` is set before the script runs.
   - **Checks after the run:**
     - the bridge is up on every port;
     - the QUIC key is unchanged;
-    - TLS and SSH are published and answer with the published keys, and the host firewall lets
-      their ports in;
+    - TLS and SSH are published, every published TLS and SSH port answers with its published key,
+      and the host firewall lets each of those ports in;
     - `transports` (read by older apps) is still QUIC only.
   - **On failure:** everything in the backup is put back and the bridge restarted. The installed
     package stays registered with dpkg.
   - nym-bridge 0.3 stops QUIC too, exiting 0, when TLS or SSH fails; `Restart=always` brings it back.
-  - It runs again only when the bridge release or the setup script changes. `NYM_BRIDGE_CFG=0` keeps it
-    off.
+  - It runs again only when the bridge release or the setup script changes. A new setup script is run
+    once it is `NYM_NTM_MIN_AGE_HOURS` old, like NTM, so a port Nym adds to both in one commit is let in
+    by the NTM step first. A setup that failed is tried once more after the updater itself is updated.
+    `NYM_BRIDGE_CFG=0` keeps it off.
 
 - **`nym-api`** (validator API / ecash signer) - **only if `nym-api.service` exists**, with or without
   a nym-node on the same box. Same source, SHA-256 check, soak delay and hourly run as `nym-node`
@@ -253,7 +256,8 @@ carries the node's IP, its secret (in a header) and the updater version, nothing
 - State: `/var/lib/nym-autoupdate/` (`last_tag`, `failed_tags`, `api_last_tag`, `api_failed_tags`, `backups/`).
   NTM: `ntm_applied_ref` (the commit applied), `ntm_failed_ref` (a commit that failed and was rolled
   back; delete it to retry), `ntm_last_tag` (release whose notes were acted on). Bridge:
-  `bridge_cfg_applied`, `bridge_cfg_failed` ("<bridge release> <setup script commit>").
+  `bridge_cfg_applied` ("<bridge release> <setup script commit>"), `bridge_cfg_failed` (the same plus
+  the updater version).
 - Logs: `/var/log/nym-autoupdate.log` and the system journal (`journalctl -t nym-autoupdate`).
 - To retry a release that previously failed health check here: remove its line from
   `/var/lib/nym-autoupdate/failed_tags`.

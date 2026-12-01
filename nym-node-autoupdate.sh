@@ -127,7 +127,7 @@ NYMI_HUB_BASE="${NYM_NYMI_HUB:-https://nymcheckby.unclelem.uk/nymi}"
 
 SELF_PATH="$(readlink -f "$0")"
 DEST_PATH="/usr/local/sbin/nym-node-autoupdate.sh"
-SCRIPT_VERSION="1.9.4"
+SCRIPT_VERSION="1.9.5"
 SELF_UPDATE_URL="${NYM_SELF_UPDATE_URL:-https://raw.githubusercontent.com/vvmmaann/nym-node-autoupdate/main/nym-node-autoupdate.sh}"
 
 # --------------------------------- logging ----------------------------------
@@ -1074,22 +1074,29 @@ maybe_run_ntm() {
 # bridge release, as an operator would. It keeps a backup of /etc/nym and the nym-node config; after
 # the run the bridge must be up on every port, with the same QUIC key, and publish TLS and SSH;
 # otherwise both are put back and the bridge restarted. It runs again only when the bridge release
-# or the setup script changes.
+# or the setup script changes. A new setup script waits NTM_MIN_AGE_HOURS, like NTM: when Nym
+# changes both in one commit (a new bridge port and NTM's rule for it), the NTM step earlier in the
+# same run opens the port before the check here needs it. A failed setup is tried once more after
+# this script is updated.
 BRIDGE_HELPER_PATH="scripts/nym-node-setup/quic_bridge_deployment.sh"
 BRIDGE_CFG_STATE="$STATE_DIR/bridge_cfg_applied"   # "<bridge tag> <setup script commit>"
 BRIDGE_CFG_FAILED="$STATE_DIR/bridge_cfg_failed"
 BRIDGE_CFG_ENABLED="${NYM_BRIDGE_CFG:-1}"
 maybe_configure_bridge() {
   [[ "$BRIDGE_CFG_ENABLED" == 1 && -n "${BRIDGE_UNIT:-}" && "${SVC_SCOPE:-system}" == system ]] || return 0
-  local btag href key node tmp json="/etc/nym/client_bridge_params.json" q0 q1 ok=1 n
+  local btag href="" hdate="" age key fkey node tmp json="/etc/nym/client_bridge_params.json" q0 q1 ok=1 n
   btag="$(cat "$BRIDGE_STATE_TAG" 2>/dev/null || true)"
   [[ "$btag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 0
   [[ "$(printf '%s\n%s\n' v0.3.0 "$btag" | sort -V | head -n1)" == v0.3.0 ]] || return 0   # TLS/SSH need 0.3+
-  href="$(gh_commit_of "$BRIDGE_HELPER_PATH" | cut -f1)" || href=""
+  IFS=$'\t' read -r href hdate < <(gh_commit_of "$BRIDGE_HELPER_PATH") || true
   [[ -n "$href" ]] || { log "[bridge] could not resolve the bridge setup script; will retry next run"; return 0; }
-  key="$btag $href"
+  key="$btag $href"; fkey="$key $SCRIPT_VERSION"
   [[ "$key" != "$(cat "$BRIDGE_CFG_STATE" 2>/dev/null || true)" ]] || return 0
-  if [[ "$key" == "$(cat "$BRIDGE_CFG_FAILED" 2>/dev/null || true)" && "${NAU_MANUAL:-0}" != "1" ]]; then return 0; fi
+  if [[ "$fkey" == "$(cat "$BRIDGE_CFG_FAILED" 2>/dev/null || true)" && "${NAU_MANUAL:-0}" != "1" ]]; then return 0; fi
+  age="$(age_hours "$hdate" 2>/dev/null || echo 0)"
+  if (( age < NTM_MIN_AGE_HOURS )); then
+    log "[bridge] the setup script changed upstream (${href:0:12}, ${age}h old); running it after ${NTM_MIN_AGE_HOURS}h"; return 0
+  fi
   [[ "$(systemctl is-active "$BRIDGE_UNIT" 2>/dev/null)" == active && -s /etc/nym/bridges.toml && -s "$json" ]] \
     || { log "[bridge] $BRIDGE_UNIT not running or /etc/nym incomplete; not configuring"; return 1; }
   n="$(ls -1 /root/.nym/nym-nodes/*/config/config.toml 2>/dev/null | wc -l)"
@@ -1136,7 +1143,7 @@ maybe_configure_bridge() {
   if (( ok )); then
     q1="$(jq -r '.transports[]? | select(.transport_type=="quic_plain") | .args.id_pubkey' "$json" 2>/dev/null)"
     [[ "$q1" == "$q0" ]] || { log "[bridge] check failed: the QUIC key changed"; ok=0; }
-    [[ "$(jq -r '[.transports_v2[]?.transport_type] | sort | join(" ")' "$json" 2>/dev/null)" == "quic_plain ssh_plain tls_plain" ]] \
+    [[ "$(jq -r '[.transports_v2[]?.transport_type] | unique | join(" ")' "$json" 2>/dev/null)" == "quic_plain ssh_plain tls_plain" ]] \
       || { log "[bridge] check failed: TLS/SSH are not published"; ok=0; }
     [[ "$(jq -r '[.transports[]?.transport_type] | join(" ")' "$json" 2>/dev/null)" == "quic_plain" ]] \
       || { log "[bridge] check failed: transports is not QUIC only (older apps would reject the gateway)"; ok=0; }
@@ -1144,8 +1151,7 @@ maybe_configure_bridge() {
   fi
   if (( ok )); then
     # what a client needs: TLS and SSH answer with the published keys, and the host firewall lets them in
-    p="$(bridge_port tls_plain "$json")"; [[ -n "$p" ]] && bridge_check_tls "$p" "$json" && fw_port_open tcp "$p" || ok=0
-    p="$(bridge_port ssh_plain "$json")"; [[ -n "$p" ]] && bridge_check_ssh "$p" "$json" && fw_port_open tcp "$p" || ok=0
+    bridge_check_published "$json" || ok=0
   fi
   if (( ok )); then
     printf '%s\n' "$key" > "$BRIDGE_CFG_STATE"; rm -f "$BRIDGE_CFG_FAILED"
@@ -1172,7 +1178,7 @@ maybe_configure_bridge() {
   tar -C / -xpf "$tmp/bins.tar" || rok=0
   bridge_put_dropin_back "$di" "$had_dropin" "$tmp/dropin.conf" || rok=0
   systemctl start "$BRIDGE_UNIT" 2>/dev/null || true
-  printf '%s\n' "$key" > "$BRIDGE_CFG_FAILED"
+  printf '%s\n' "$fkey" > "$BRIDGE_CFG_FAILED"
   if (( rok )) && is_healthy "$BRIDGE_UNIT" "$BRIDGE_BIN" "" && bridge_listening "$BRIDGE_UNIT" "$BRIDGE_BIN" \
      && [[ "$(jq -r '.transports[]? | select(.transport_type=="quic_plain") | .args.id_pubkey' "$json" 2>/dev/null)" == "$q0" ]]; then
     notify rollback "Bridge TLS/SSH setup failed; restored, QUIC is up. See $LOGFILE"; rm -rf "$tmp"; return 1
@@ -1181,23 +1187,32 @@ maybe_configure_bridge() {
   notify failed "CRITICAL: bridge setup failed AND the restore did not bring the bridge back; backup kept in $tmp"; return 2
 }
 
-bridge_port() {           # args: transport_type, client params ; the port it is published on
-  jq -r --arg t "$1" '.transports_v2[]? | select(.transport_type==$t) | .args.addresses[0] // empty' "$2" 2>/dev/null | sed -E 's/.*:([0-9]+)$/\1/'
+# Every TLS and SSH entry of transports_v2 (bridge 0.4 publishes two of each, e.g. 4443 and 443, 4422
+# and 2222): on its port the bridge serves that entry's key, and the host firewall lets the port in.
+bridge_check_published() {   # arg: client params
+  local t a k h p n=0 rc=0
+  while IFS='|' read -r t a k h; do
+    n=$((n + 1)); p="${a##*:}"
+    [[ "$p" =~ ^[0-9]+$ ]] || { log "[bridge] check failed: a $t entry has no port"; rc=1; continue; }
+    if [[ "$t" == tls_plain ]]; then bridge_check_tls "$p" "$k" "$h" </dev/null || rc=1
+    else bridge_check_ssh "$p" "$k" </dev/null || rc=1; fi
+    fw_port_open tcp "$p" </dev/null || rc=1
+  done < <(jq -r '.transports_v2[]? | select(.transport_type == "tls_plain" or .transport_type == "ssh_plain")
+                  | [.transport_type, (.args.addresses[0] // ""), (.args.id_pubkey // ""), (.args.host // "")] | join("|")' "$1" 2>/dev/null)
+  (( n > 0 )) || { log "[bridge] check failed: no TLS/SSH entry to check"; return 1; }
+  return "$rc"
 }
-# TLS on <port> serves the published key: the certificate's ed25519 key equals the tls_plain id_pubkey.
-bridge_check_tls() {      # args: port, client params
-  local want host got
-  want="$(jq -r '.transports_v2[]? | select(.transport_type=="tls_plain") | .args.id_pubkey' "$2")"
-  host="$(jq -r '.transports_v2[]? | select(.transport_type=="tls_plain") | .args.host // empty' "$2")"
+# TLS on <port> serves <key>: the certificate's ed25519 key equals the entry's id_pubkey.
+bridge_check_tls() {      # args: port, published key, SNI host (may be empty)
+  local want="$2" host="$3" got
   got="$(timeout 10 openssl s_client -connect "127.0.0.1:$1" ${host:+-servername "$host"} </dev/null 2>/dev/null \
          | openssl x509 -pubkey -noout 2>/dev/null | openssl pkey -pubin -outform DER 2>/dev/null | tail -c 32 | base64 -w0)"
   [[ -n "$want" && "$got" == "$want" ]] && return 0
   log "[bridge] check failed: TLS on tcp/$1 does not serve the published key"; return 1
 }
-# SSH on <port> answers SSH-2.0 and its ed25519 host key equals the ssh_plain id_pubkey.
-bridge_check_ssh() {      # args: port, client params
-  local want banner got
-  want="$(jq -r '.transports_v2[]? | select(.transport_type=="ssh_plain") | .args.id_pubkey' "$2")"
+# SSH on <port> answers SSH-2.0 and its ed25519 host key equals the entry's id_pubkey.
+bridge_check_ssh() {      # args: port, published key
+  local want="$2" banner got
   banner="$(timeout 5 bash -c "exec 3<>/dev/tcp/127.0.0.1/$1 && head -n1 <&3" 2>/dev/null | tr -d '\r')"
   got="$(ssh-keyscan -T 5 -t ed25519 -p "$1" 127.0.0.1 2>/dev/null | awk '$2=="ssh-ed25519" {print $3; exit}' | base64 -d 2>/dev/null | tail -c 32 | base64 -w0)"
   [[ "$banner" == SSH-2.0-* && -n "$want" && "$got" == "$want" ]] && return 0
@@ -1303,7 +1318,7 @@ ufw_view() {              # args: proto port
 # Protocol ports there (Ansible deploy, nym_ufw_rules). Same here, only where ufw is active. A port a
 # ufw rule closes or limits to some sources or an interface is left alone and reported.
 # UFW_PORTS_ENABLED=0 in the config turns it off.
-UFW_ENTRY_PORTS="4443/tcp 4443/udp 4422/tcp 41264/tcp 51264/udp"
+UFW_ENTRY_PORTS="4443/tcp 4443/udp 4422/tcp 443/tcp 2222/tcp 41264/tcp 51264/udp"   # 443, 2222: bridge 0.4
 UFW_PORTS_ENABLED="${NYM_UFW_PORTS:-1}"
 UFW_FAILED_STATE="$STATE_DIR/ufw_failed"
 maybe_open_ufw_ports() {
