@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.9.6 - 2027-01-01
+
+- **`doctor` no longer takes a network failure for a moved file.** It says "not found (moved?)" for the
+  operator notes and NTM only when GitHub answers 404. Any other failure is reported as "could not read"
+  and checked again on the next run, without an alert. Updates themselves were not affected.
+
 ## 1.9.5 - 2026-12-01
 
 nym-bridge 0.4 ("Nym Bridges Upgrade"): the bridge setup script now adds TLS on 443 and SSH on 2222

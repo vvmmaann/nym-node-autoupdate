@@ -127,7 +127,7 @@ NYMI_HUB_BASE="${NYM_NYMI_HUB:-https://nymcheckby.unclelem.uk/nymi}"
 
 SELF_PATH="$(readlink -f "$0")"
 DEST_PATH="/usr/local/sbin/nym-node-autoupdate.sh"
-SCRIPT_VERSION="1.9.5"
+SCRIPT_VERSION="1.9.6"
 SELF_UPDATE_URL="${NYM_SELF_UPDATE_URL:-https://raw.githubusercontent.com/vvmmaann/nym-node-autoupdate/main/nym-node-autoupdate.sh}"
 
 # --------------------------------- logging ----------------------------------
@@ -1365,8 +1365,18 @@ newest_node_tag() {       # stdin: nymtech/nym releases JSON
     | sort_by(.published_at) | reverse | .[0].tag_name // empty' 2>/dev/null || true
 }
 
+# HTTP status of a file on GitHub, 000 when there was no answer. Only a 404 means the file moved.
+raw_status() {   # arg: url
+  local f code=000
+  for f in "" -4; do
+    code="$(curl $f -sSL -o /dev/null -w '%{http_code}' --proto '=https' --proto-redir '=https' --connect-timeout 8 --retry 2 --max-time 60 "$1" 2>/dev/null)" || true
+    [[ "$code" == 200 || "$code" == 404 ]] && break
+  done
+  printf '%s' "${code:-000}"
+}
+
 doctor_checks() {
-  local scope="${1:-all}" warn=0 rels lt pub age ntag tag hasa ref path reach=0 tmp c miss t
+  local scope="${1:-all}" warn=0 rels lt pub age ntag tag hasa ref path reach=0 tmp c miss t code lost=""
   # nym-node: the newest release that ships nym-node must carry our tag prefix, and the newest
   # stable one must not be stale (a renamed tag or asset shows up as "nothing new for weeks")
   if rels="$(gh_releases "$REPO" 2>/dev/null)"; then
@@ -1397,11 +1407,12 @@ doctor_checks() {
   # wait it must have its own section (a missing section past that = moved file or new heading format)
   for ref in $OP_CHANGELOG_REFS; do
     for path in $OP_CHANGELOG_PATHS; do
-      curl -fsS -o /dev/null --proto '=https' --connect-timeout 8 --max-time 60 \
-        "https://raw.githubusercontent.com/$REPO/$ref/$path" 2>/dev/null && { reach=1; break 2; }
+      code="$(raw_status "https://raw.githubusercontent.com/$REPO/$ref/$path")"
+      case "$code" in 200) reach=1; break 2 ;; 404) ;; *) lost="$code" ;; esac
     done
   done
-  if (( reach == 0 )); then echo "WARN operator notes: not found at any known path (docs moved?)"; warn=1
+  if (( reach == 0 )) && [[ -n "$lost" ]]; then echo "WARN operator notes: could not read them from GitHub (HTTP $lost)"; warn=1
+  elif (( reach == 0 )); then echo "WARN operator notes: not found at any known path (docs moved?)"; warn=1
   elif [[ -n "$lt" ]]; then
     if op_changelog_section "${lt#${TAG_PREFIX}}" >/dev/null; then echo "ok   operator notes: section for $lt found"
     elif (( ${age:-0} >= NTM_DOCS_WAIT_HOURS )); then echo "WARN operator notes: no section for $lt, released ${age}h ago (heading format changed?)"; warn=1
@@ -1419,7 +1430,10 @@ doctor_checks() {
         if [[ -n "$miss" ]]; then echo "WARN NTM: $NTM_BRANCH @ ${t:0:12} lacks subcommand(s):$miss"; warn=1
         else echo "ok   NTM: $NTM_BRANCH @ ${t:0:12} has complete_networking_configuration"; fi
       else
-        echo "WARN NTM: $NTM_REPO_PATH not found at $t (moved?)"; warn=1
+        code="$(raw_status "https://raw.githubusercontent.com/$REPO/$t/$NTM_REPO_PATH")"
+        if [[ "$code" == 404 ]]; then echo "WARN NTM: $NTM_REPO_PATH not found at $t (moved?)"
+        else echo "WARN NTM: could not read $NTM_REPO_PATH from GitHub (HTTP $code)"; fi
+        warn=1
       fi
       rm -f "$tmp"
     done
